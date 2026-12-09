@@ -32,6 +32,17 @@
             <label for="end_date" class="form-label">End Date</label>
             <input type="date" name="end_date" id="end_date" class="form-control" value="{{ request.GET.end_date|default:'' }}">
         </div>
+
+        {% if wholesale_access %}
+        <div class="form-group" style="margin-bottom: 0;">
+            <label for="sale_mode_filter" class="form-label">Sales Channel</label>
+            <select name="sale_mode_filter" id="sale_mode_filter" class="form-control">
+                <option value="BOTH" {% if sale_mode_filter == 'BOTH' %}selected{% endif %}>Retail + Wholesale</option>
+                <option value="RETAIL" {% if sale_mode_filter == 'RETAIL' %}selected{% endif %}>Retail Only</option>
+                <option value="WHOLESALE" {% if sale_mode_filter == 'WHOLESALE' %}selected{% endif %}>Wholesale Only</option>
+            </select>
+        </div>
+        {% endif %}
         
         {% if is_admin %}
         <div class="form-group" style="margin-bottom: 0;">

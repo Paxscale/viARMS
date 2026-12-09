@@ -233,6 +233,15 @@ class Product(models.Model):
         ('FABRIC', 'Fabric'),
         ('OTHER', 'Other'),
     ]
+    SALE_MODE_CHOICES = [
+        ('RETAIL', 'Retail only'),
+        ('WHOLESALE', 'Wholesale only'),
+        ('BOTH', 'Retail and wholesale'),
+    ]
+    WHOLESALE_UNIT_CHOICES = [
+        ('PIECE', 'Pieces'),
+        ('PACK', 'Packs'),
+    ]
 
     name = models.CharField(max_length=200)
     sku = models.CharField(max_length=50, db_index=True, verbose_name="SKU/Barcode")
@@ -246,6 +255,10 @@ class Product(models.Model):
     expiry_date = models.DateField(null=True, blank=True, help_text="Product expiration date")
     image = models.ImageField(upload_to='products/', blank=True, null=True)
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='products', null=True, blank=True)
+    sale_mode = models.CharField(max_length=20, choices=SALE_MODE_CHOICES, default='RETAIL')
+    wholesale_unit = models.CharField(max_length=20, choices=WHOLESALE_UNIT_CHOICES, default='PIECE')
+    wholesale_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    pack_size = models.PositiveIntegerField(default=1)
 
     # Business-specific customizable attributes
     # Pharmaceuticals
@@ -317,11 +330,40 @@ class Product(models.Model):
         today = timezone.localdate()
         return today < self.expiry_date <= today + timezone.timedelta(days=30)
 
+
+class ProductExpiryAlert(models.Model):
+    ALERT_TYPES = [
+        ('SOON', 'Expiring soon'),
+        ('EXPIRED', 'Expired'),
+    ]
+
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='expiry_alerts')
+    expiry_date = models.DateField()
+    alert_type = models.CharField(max_length=10, choices=ALERT_TYPES)
+    notification = models.ForeignKey(
+        'AdminNotification', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='product_expiry_alerts',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['product', 'expiry_date', 'alert_type'],
+                name='unique_product_expiry_alert',
+            ),
+        ]
+
+
 class Sale(models.Model):
     PAYMENT_METHODS = [
         ('CASH', 'Cash'),
         ('CARD', 'Card'),
         ('MOBILE_MONEY', 'Mobile Money'),
+    ]
+    SALE_MODE_CHOICES = [
+        ('RETAIL', 'Retail'),
+        ('WHOLESALE', 'Wholesale'),
     ]
 
     receipt_number = models.CharField(max_length=100, unique=True)
@@ -334,6 +376,7 @@ class Sale(models.Model):
     payment_method = models.CharField(max_length=20, choices=PAYMENT_METHODS, default='CASH')
     cashier = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='sales')
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='sales', null=True, blank=True)
+    sale_mode = models.CharField(max_length=20, choices=SALE_MODE_CHOICES, default='RETAIL')
 
     def __str__(self):
         return f"Sale {self.receipt_number} - {self.timestamp.strftime('%Y-%m-%d %H:%M')}"
@@ -350,6 +393,8 @@ class SaleItem(models.Model):
     sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name='items')
     product = models.ForeignKey(Product, on_delete=models.SET_NULL, null=True, related_name='sale_items')
     quantity = models.IntegerField()
+    units_quantity = models.PositiveIntegerField(default=1)
+    wholesale_unit = models.CharField(max_length=20, choices=Product.WHOLESALE_UNIT_CHOICES, default='PIECE')
     unit_cost_price = models.DecimalField(max_digits=10, decimal_places=2, help_text="Cost price at the time of sale")
     unit_price = models.DecimalField(max_digits=10, decimal_places=2, help_text="Selling price at the time of sale")
     subtotal = models.DecimalField(max_digits=10, decimal_places=2)
@@ -508,6 +553,47 @@ class NotificationEmail(models.Model):
 
     def __str__(self):
         return f"{self.recipient} ({self.status})"
+
+
+class PushSubscription(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='push_subscriptions')
+    endpoint = models.URLField(max_length=2048, unique=True)
+    p256dh = models.CharField(max_length=255)
+    auth = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['created_at']
+
+
+class NotificationPushDelivery(models.Model):
+    STATUS_CHOICES = [
+        ('PENDING', 'Pending'),
+        ('SENT', 'Sent'),
+        ('FAILED', 'Failed'),
+        ('SKIPPED', 'No active subscription'),
+    ]
+
+    notification = models.ForeignKey(
+        AdminNotification, on_delete=models.CASCADE, related_name='push_deliveries',
+    )
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='push_deliveries')
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='PENDING', db_index=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(default=timezone.now, db_index=True)
+    last_error = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    sent_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['notification', 'user'],
+                name='unique_notification_push_user',
+            ),
+        ]
 
 
 class StockInReport(models.Model):

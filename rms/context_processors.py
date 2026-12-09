@@ -1,6 +1,7 @@
 from django.db.models import Q
 from django.conf import settings
 from .models import AdminNotification, NotificationReadStatus
+from .notification_delivery import get_notification_tenant
 
 
 def user_roles(request):
@@ -20,8 +21,7 @@ def user_roles(request):
         try:
             owner = request.user.profile.tenant_owner or request.user
             wholesale_access = (
-                owner.profile.plan != 'STANDARD'
-                and owner.profile.tenant_type in {'WHOLESALE', 'RETAIL_WHOLESALE'}
+                owner.profile.plan in {'PREMIUM', 'GOLDEN_PREMIUM'}
             )
         except Exception:
             wholesale_access = False
@@ -33,9 +33,7 @@ def user_roles(request):
 
         # Notifications for this user/tenant
         try:
-            tenant_user = request.user
-            if hasattr(request.user, 'profile') and request.user.profile.tenant_owner:
-                tenant_user = request.user.profile.tenant_owner
+            tenant_user = get_notification_tenant(request.user)
 
             # Active notifications matching tenant or broadcast
             qs = AdminNotification.objects.filter(is_active=True).filter(
@@ -76,6 +74,8 @@ def user_roles(request):
         'has_urgent_notification': urgent_notification is not None,
         'urgent_notification': urgent_notification,
         'wholesale_access': wholesale_access,
+        'vapid_public_key': getattr(settings, 'VAPID_PUBLIC_KEY', ''),
+        'web_push_enabled': getattr(settings, 'WEB_PUSH_ENABLED', False),
     }
 
 

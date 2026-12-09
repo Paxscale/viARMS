@@ -43,10 +43,11 @@ import logging
 import json
 import uuid
 from io import BytesIO
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from PIL import Image, ImageOps
+from django.conf import settings
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required, user_passes_test
 from django.contrib.auth import login, logout, authenticate
@@ -68,8 +69,8 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.contrib.auth.models import User
-from .models import Category, Product, Sale, SaleItem, StoreSettings, Shop, UserProfile, Advertisement, AdminNotification, NotificationReadStatus, SubscriptionPayment, ActivityLog, StockInReport, AccountAppeal
-from .notification_delivery import create_admin_notification
+from .models import Category, Product, Sale, SaleItem, StoreSettings, Shop, UserProfile, Advertisement, AdminNotification, NotificationReadStatus, PushSubscription, SubscriptionPayment, ActivityLog, StockInReport, AccountAppeal
+from .notification_delivery import create_admin_notification, get_notification_tenant
 from .stock_reporting import record_stock_additions
 from .activity_logging import log_business_activity
 
@@ -79,6 +80,15 @@ MAX_PRODUCT_IMAGE_SIZE = 5 * 1024 * 1024
 MAX_COMPRESSED_PRODUCT_IMAGE_SIZE = 50 * 1024
 MAX_BULK_PRODUCTS = 20
 MAX_BULK_UPLOAD_SIZE = 20 * 1024 * 1024
+WHOLESALE_UPGRADE_MESSAGE = (
+    'Upgrade to Premium or Golden Premium to use Wholesale mode and sales filters.'
+)
+PUSH_SERVICE_HOSTS = {
+    'fcm.googleapis.com',
+    'updates.push.services.mozilla.com',
+    'push.services.mozilla.com',
+    'web.push.apple.com',
+}
 PRODUCT_IMAGE_FORMATS = {
     'JPEG': 'jpg',
     'PNG': 'png',
@@ -442,8 +452,7 @@ def has_wholesale_access(user):
     profile = getattr(tenant_owner, 'profile', None) if tenant_owner else None
     return bool(
         profile
-        and profile.plan != 'STANDARD'
-        and profile.tenant_type in {'WHOLESALE', 'RETAIL_WHOLESALE'}
+        and profile.plan in {'PREMIUM', 'GOLDEN_PREMIUM'}
     )
 
 def register_view(request):
@@ -1311,7 +1320,7 @@ def toggle_dashboard_mode(request):
     current = request.session.get('dashboard_mode', 'retail')
     if not has_wholesale_access(request.user):
         request.session['dashboard_mode'] = 'retail'
-        messages.info(request, 'Wholesale mode is not included with the Standard plan.')
+        messages.info(request, WHOLESALE_UPGRADE_MESSAGE)
         return redirect('dashboard')
     new_mode = 'wholesale' if current == 'retail' else 'retail'
     request.session['dashboard_mode'] = new_mode
@@ -1325,7 +1334,7 @@ def wholesale_dashboard_view(request):
     """Wholesale dashboard entry point. Sets session mode to wholesale and delegates to dashboard_view."""
     if not has_wholesale_access(request.user):
         request.session['dashboard_mode'] = 'retail'
-        messages.info(request, 'Wholesale mode is not included with the Standard plan.')
+        messages.info(request, WHOLESALE_UPGRADE_MESSAGE)
         return redirect('dashboard')
     request.session['dashboard_mode'] = 'wholesale'
     request.session.modified = True
@@ -1341,8 +1350,10 @@ def dashboard_view(request):
     user_shop = user_profile.shop
 
     # Active dashboard mode: 'retail' or 'wholesale'
+    wholesale_access = has_wholesale_access(request.user)
     dashboard_mode = request.session.get('dashboard_mode', 'retail')
-    if dashboard_mode == 'wholesale' and not has_wholesale_access(request.user):
+    upgrade_notice = dashboard_mode == 'wholesale' and not wholesale_access
+    if upgrade_notice:
         dashboard_mode = 'retail'
         request.session['dashboard_mode'] = 'retail'
 
@@ -1350,16 +1361,25 @@ def dashboard_view(request):
     
     start_date_str = request.GET.get('start_date')
     end_date_str = request.GET.get('end_date')
+    sale_mode_filter = request.GET.get('sale_mode_filter', dashboard_mode.upper())
+    if sale_mode_filter not in ('RETAIL', 'WHOLESALE', 'BOTH'):
+        sale_mode_filter = dashboard_mode.upper()
+    if not wholesale_access and sale_mode_filter != 'RETAIL':
+        sale_mode_filter = 'RETAIL'
+        upgrade_notice = True
+    if upgrade_notice:
+        messages.info(request, WHOLESALE_UPGRADE_MESSAGE)
     
-    if start_date_str:
-        start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date()
-    else:
+    try:
+        start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date() if start_date_str else today
+    except (TypeError, ValueError):
         start_date = today
-
-    if end_date_str:
-        end_date = datetime.strptime(end_date_str, "%Y-%m-%d").date()
-    else:
+    try:
+        end_date = datetime.strptime(end_date_str, "%Y-%m-%d").date() if end_date_str else today
+    except (TypeError, ValueError):
         end_date = today
+    if end_date < start_date:
+        start_date, end_date = end_date, start_date
 
     start_of_period = timezone.make_aware(datetime.combine(start_date, datetime.min.time()))
     end_of_period = timezone.make_aware(datetime.combine(end_date, datetime.max.time()))
@@ -1404,6 +1424,9 @@ def dashboard_view(request):
         sales_qs = sales_qs.none()
         products_qs = products_qs.none()
 
+    if sale_mode_filter in ('RETAIL', 'WHOLESALE'):
+        sales_qs = sales_qs.filter(sale_mode=sale_mode_filter)
+
     # Sales metrics
     period_sales = sales_qs.filter(timestamp__range=(start_of_period, end_of_period))
     today_revenue = period_sales.aggregate(total=Sum('total_amount'))['total'] or Decimal('0.00')
@@ -1411,7 +1434,7 @@ def dashboard_view(request):
 
     today_tax = period_sales.aggregate(total=Sum('tax_amount'))['total'] or Decimal('0.00')
     period_items = SaleItem.objects.filter(sale__in=period_sales)
-    today_cost = sum(item.unit_cost_price * item.quantity for item in period_items)
+    today_cost = sum(item.unit_cost_price * item.units_quantity for item in period_items)
     today_profit = today_revenue - today_tax - today_cost
 
     # Stock metrics
@@ -1445,7 +1468,7 @@ def dashboard_view(request):
         day_tax = day_sales.aggregate(total=Sum('tax_amount'))['total'] or Decimal('0.00')
         
         day_items = SaleItem.objects.filter(sale__in=day_sales)
-        day_cost = sum(item.unit_cost_price * item.quantity for item in day_items)
+        day_cost = sum(item.unit_cost_price * item.units_quantity for item in day_items)
         day_prof = day_rev - day_tax - day_cost
 
         chart_labels.append(day.strftime('%a (%b %d)'))
@@ -1456,7 +1479,7 @@ def dashboard_view(request):
     thirty_days_ago = timezone.now() - timedelta(days=30)
     top_selling = SaleItem.objects.filter(sale__in=sales_qs.filter(timestamp__gte=thirty_days_ago)) \
         .values('product__name') \
-        .annotate(total_qty=Sum('quantity'), total_rev=Sum('subtotal')) \
+        .annotate(total_qty=Sum('units_quantity'), total_rev=Sum('subtotal')) \
         .order_by('-total_qty')[:5]
 
     book_accessories_metrics = {}
@@ -1474,7 +1497,7 @@ def dashboard_view(request):
         ).values(
             'product__name', 'product__author', 'product__publisher', 'product__isbn'
         ).annotate(
-            total_qty=Sum('quantity'),
+            total_qty=Sum('units_quantity'),
             total_revenue=Sum('subtotal'),
         ).order_by('-total_qty')[:6]
         accessory_low_stock = accessory_products.filter(
@@ -1510,17 +1533,22 @@ def dashboard_view(request):
     # Wholesale specific metrics and bulk inventory management data
     wholesale_metrics = {}
     if dashboard_mode == 'wholesale':
-        all_wh_prods = list(products_qs.select_related('category', 'shop').order_by('name'))
+        all_wh_prods = list(products_qs.filter(sale_mode__in=['WHOLESALE', 'BOTH'], wholesale_price__isnull=False).select_related('category', 'shop').order_by('name'))
         total_stock_units = sum(p.stock_quantity for p in all_wh_prods)
         total_inventory_cost = sum(Decimal(str(p.stock_quantity)) * p.cost_price for p in all_wh_prods)
-        total_inventory_wholesale_val = sum(Decimal(str(p.stock_quantity)) * p.selling_price for p in all_wh_prods)
+        total_inventory_wholesale_val = sum(
+            Decimal(str(p.stock_quantity)) * (p.wholesale_price or p.selling_price)
+            for p in all_wh_prods
+        )
         potential_inventory_profit = total_inventory_wholesale_val - total_inventory_cost
         avg_inv_margin_pct = (potential_inventory_profit / total_inventory_wholesale_val * 100) if total_inventory_wholesale_val > 0 else Decimal('0.0')
 
-        total_units_sold = sum(item.quantity for item in period_items)
+        total_units_sold = sum(item.units_quantity for item in period_items)
         avg_order_value = (today_revenue / today_count) if today_count > 0 else Decimal('0.00')
         avg_units_per_order = (total_units_sold / today_count) if today_count > 0 else 0
         realized_margin_pct = (today_profit / today_revenue * 100) if today_revenue > 0 else Decimal('0.0')
+        selected_day_count = max(1, (end_date - start_date).days + 1)
+        sales_frequency_per_day = Decimal(today_count) / Decimal(selected_day_count)
 
         reorder_items = []
         for p in all_wh_prods:
@@ -1540,21 +1568,22 @@ def dashboard_view(request):
         high_value_sales = period_sales.select_related('cashier', 'shop').order_by('-total_amount')[:6]
 
         top_bulk_movers = period_items.values('product__name', 'product__sku') \
-            .annotate(total_qty=Sum('quantity'), total_rev=Sum('subtotal')) \
+            .annotate(total_qty=Sum('units_quantity'), total_rev=Sum('subtotal')) \
             .order_by('-total_qty')[:6]
 
         inventory_rows = []
         for p in all_wh_prods[:60]:
             qty_dec = Decimal(str(p.stock_quantity))
             cost_val = qty_dec * p.cost_price
-            sell_val = qty_dec * p.selling_price
-            unit_prof = p.selling_price - p.cost_price
-            marg = (unit_prof / p.selling_price * 100) if p.selling_price > 0 else Decimal('0.0')
+            wholesale_price = p.wholesale_price or p.selling_price
+            sell_val = qty_dec * wholesale_price
+            unit_prof = wholesale_price - p.cost_price
+            marg = (unit_prof / wholesale_price * 100) if wholesale_price > 0 else Decimal('0.0')
             inventory_rows.append({
                 'product': p,
                 'stock': p.stock_quantity,
                 'cost_price': p.cost_price,
-                'wholesale_price': p.selling_price,
+                'wholesale_price': wholesale_price,
                 'cost_valuation': cost_val,
                 'wholesale_valuation': sell_val,
                 'unit_profit': unit_prof,
@@ -1570,6 +1599,7 @@ def dashboard_view(request):
             'total_units_sold': total_units_sold,
             'avg_order_value': avg_order_value,
             'avg_units_per_order': round(avg_units_per_order, 1),
+            'sales_frequency_per_day': sales_frequency_per_day,
             'realized_margin_pct': realized_margin_pct,
             'reorder_items': reorder_items,
             'reorder_count': len(reorder_items),
@@ -1610,6 +1640,8 @@ def dashboard_view(request):
         'shops': shops,
         'selected_shop': selected_shop,
         'current_shop_id': str(selected_shop.id) if selected_shop else '',
+        'sale_mode_filter': sale_mode_filter,
+        'wholesale_access': wholesale_access,
         'start_date': start_date.strftime("%Y-%m-%d"),
         'end_date': end_date.strftime("%Y-%m-%d"),
     }
@@ -1626,6 +1658,11 @@ def pos_view(request):
     user_shop = user_profile.shop
     user_is_admin = is_admin(request.user)
     tenant = get_tenant_scope(request.user)
+    dashboard_mode = request.session.get('dashboard_mode', 'retail')
+    wholesale_mode = dashboard_mode == 'wholesale' and has_wholesale_access(request.user)
+    if dashboard_mode == 'wholesale' and not wholesale_mode:
+        dashboard_mode = 'retail'
+        request.session['dashboard_mode'] = 'retail'
     
     if user_is_admin:
         shop_id = request.GET.get('shop_id')
@@ -1654,6 +1691,10 @@ def pos_view(request):
 
     if user_shop:
         products_query = products_query.filter(shop=user_shop)
+    if wholesale_mode:
+        products_query = products_query.filter(sale_mode__in=['WHOLESALE', 'BOTH'], wholesale_price__isnull=False)
+    else:
+        products_query = products_query.filter(sale_mode__in=['RETAIL', 'BOTH'])
     
     # Hide expired items (keep products with no expiry date or future expiry)
     products = products_query.filter(
@@ -1672,12 +1713,18 @@ def pos_view(request):
     # Format products for JS search, adding expiry warning flags and custom attributes
     products_json = []
     for p in products:
+        pos_price = p.wholesale_price if wholesale_mode and p.wholesale_price is not None else p.selling_price
+        pos_pack_size = p.pack_size if wholesale_mode and p.wholesale_unit == 'PACK' else 1
         products_json.append({
             'id': p.id,
             'name': p.name,
             'sku': p.sku,
-            'selling_price': str(p.selling_price),
+            'selling_price': str(pos_price),
             'stock_quantity': p.stock_quantity,
+            'sale_mode': p.sale_mode,
+            'wholesale_mode': wholesale_mode,
+            'wholesale_unit': p.wholesale_unit if wholesale_mode else 'PIECE',
+            'pack_size': pos_pack_size,
             'category_id': p.category.id if p.category else None,
             'category_name': p.category.name if p.category else 'Uncategorized',
             'is_low_stock': p.is_low_stock,
@@ -1723,6 +1770,7 @@ def pos_view(request):
         'is_manager': is_manager(request.user),
         'user_shop': user_shop,
         'shops': shops,
+        'wholesale_mode': wholesale_mode,
         'business_type': user_profile.business_type,
     }
     return render(request, 'pos.html', context)
@@ -1736,17 +1784,36 @@ def checkout_api(request):
     user_profile = request.user.profile
     if not request.user.is_superuser and user_profile.is_account_suspended:
         return JsonResponse({'success': False, 'error': 'Store account is suspended because the subscription expired or is inactive. Renew to restore access; your business data is retained.'}, status=403)
-    user_shop = user_profile.shop
-
-    if not user_shop:
-        return JsonResponse({'success': False, 'error': 'Cashier profile is not linked to any shop branch.'}, status=400)
-
     try:
         data = json.loads(request.body)
         cart_items = data.get('items', [])
         discount = Decimal(str(data.get('discount', 0.00)))
         payment_method = data.get('payment_method', 'CASH')
         local_receipt_number = data.get('local_receipt_number')
+        requested_sale_mode = data.get('sale_mode', 'RETAIL').upper()
+        tenant = get_tenant_scope(request.user)
+        selected_shop_id = data.get('shop_id')
+
+        if requested_sale_mode == 'WHOLESALE' and not has_wholesale_access(request.user):
+            return JsonResponse({'success': False, 'error': 'Wholesale checkout requires a Premium or Golden Premium plan.'}, status=403)
+        if requested_sale_mode not in ('RETAIL', 'WHOLESALE'):
+            return JsonResponse({'success': False, 'error': 'Invalid sale mode.'}, status=400)
+
+        if is_admin(request.user):
+            if selected_shop_id:
+                if tenant:
+                    user_shop = Shop.objects.filter(id=selected_shop_id, tenant_owner=tenant).first()
+                else:
+                    user_shop = Shop.objects.filter(id=selected_shop_id).first()
+            elif tenant:
+                user_shop = Shop.objects.filter(tenant_owner=tenant).first()
+            else:
+                user_shop = Shop.objects.first()
+        else:
+            user_shop = user_profile.shop
+
+        if not user_shop:
+            return JsonResponse({'success': False, 'error': 'No shop branch is available for this sale.'}, status=400)
 
         if local_receipt_number and Sale.objects.filter(receipt_number=local_receipt_number).exists():
             return JsonResponse({'success': False, 'error': 'Sale already synced.'}, status=400)
@@ -1771,6 +1838,22 @@ def checkout_api(request):
                 return JsonResponse({'success': False, 'error': 'Invalid quantity.'}, status=400)
 
             product = Product.objects.select_for_update().get(id=product_id, is_active=True, shop=user_shop)
+            cart_quantity = quantity
+
+            if requested_sale_mode == 'RETAIL':
+                if product.sale_mode not in ('RETAIL', 'BOTH'):
+                    return JsonResponse({'success': False, 'error': f"Product '{product.name}' is not available in Retail mode."}, status=400)
+                unit_price = product.selling_price
+                units_quantity = quantity
+                unit_type = 'PIECE'
+                stock_quantity_needed = quantity
+            else:
+                if product.sale_mode not in ('WHOLESALE', 'BOTH') or product.wholesale_price is None:
+                    return JsonResponse({'success': False, 'error': f"Product '{product.name}' is not configured for wholesale."}, status=400)
+                unit_price = product.wholesale_price
+                unit_type = product.wholesale_unit
+                units_quantity = quantity * product.pack_size if unit_type == 'PACK' else quantity
+                stock_quantity_needed = units_quantity
 
             # Block expired products from being sold
             if product.is_expired:
@@ -1779,20 +1862,23 @@ def checkout_api(request):
                     'error': f"Product '{product.name}' is expired (Expiry: {product.expiry_date}) and cannot be sold."
                 }, status=400)
 
-            if product.stock_quantity < quantity:
+            if product.stock_quantity < stock_quantity_needed:
                 return JsonResponse({
                     'success': False, 
-                    'error': f"Insufficient stock for '{product.name}'. Available: {product.stock_quantity}, Requested: {quantity}."
+                    'error': f"Insufficient stock for '{product.name}'. Available: {product.stock_quantity}, Requested: {stock_quantity_needed}."
                 }, status=400)
 
-            item_subtotal = product.selling_price * quantity
+            item_subtotal = unit_price * cart_quantity
             subtotal += item_subtotal
 
             sale_items_data.append({
                 'product': product,
-                'quantity': quantity,
+                'quantity': cart_quantity,
+                'stock_quantity_needed': stock_quantity_needed,
+                'units_quantity': units_quantity,
+                'wholesale_unit': unit_type,
                 'unit_cost_price': product.cost_price,
-                'unit_price': product.selling_price,
+                'unit_price': unit_price,
                 'subtotal': item_subtotal
             })
 
@@ -1818,7 +1904,8 @@ def checkout_api(request):
             total_amount=total_amount,
             payment_method=payment_method,
             cashier=request.user,
-            shop=user_shop
+            shop=user_shop,
+            sale_mode=requested_sale_mode
         )
 
         # Create Sale Items and update stock
@@ -1830,12 +1917,14 @@ def checkout_api(request):
                 sale=sale,
                 product=product,
                 quantity=qty,
+                units_quantity=item_data['units_quantity'],
+                wholesale_unit=item_data['wholesale_unit'],
                 unit_cost_price=item_data['unit_cost_price'],
                 unit_price=item_data['unit_price'],
                 subtotal=item_data['subtotal']
             )
 
-            product.stock_quantity -= qty
+            product.stock_quantity -= item_data['stock_quantity_needed']
             product.save()
 
         log_business_activity(
@@ -2009,6 +2098,25 @@ def product_list_view(request):
             cat_id = request.POST.get('category_id')
             cost = Decimal(request.POST.get('cost_price', 0.00))
             sell = Decimal(request.POST.get('selling_price', 0.00))
+            sale_mode = request.POST.get('sale_mode', 'RETAIL')
+            wholesale_unit = request.POST.get('wholesale_unit', 'PIECE')
+            wholesale_price_raw = request.POST.get('wholesale_price', '').strip()
+            wholesale_price = Decimal(wholesale_price_raw) if wholesale_price_raw else None
+            try:
+                pack_size = int(request.POST.get('pack_size', 1))
+            except (TypeError, ValueError):
+                pack_size = 1
+            if sale_mode not in dict(Product.SALE_MODE_CHOICES):
+                messages.error(request, "Invalid sales channel.")
+                return redirect('products')
+            if wholesale_unit not in dict(Product.WHOLESALE_UNIT_CHOICES):
+                messages.error(request, "Invalid wholesale unit.")
+                return redirect('products')
+            if sale_mode in ('WHOLESALE', 'BOTH') and wholesale_price is None:
+                messages.error(request, "Wholesale price is required for wholesale products.")
+                return redirect('products')
+            if pack_size < 1:
+                pack_size = 1
             if cost > sell:
                 messages.error(request, "Cost price cannot be greater than selling price.")
                 return redirect('products')
@@ -2087,7 +2195,9 @@ def product_list_view(request):
                         nafdac_reg_no=nafdac_reg_no, storage_conditions=storage_conditions,
                         author=author, publisher=publisher, isbn=isbn,
                         color=color, size=size, warranty_period=warranty_period,
-                        material=material, image=uploaded_image
+                        material=material, image=uploaded_image,
+                        sale_mode=sale_mode, wholesale_unit=wholesale_unit,
+                        wholesale_price=wholesale_price, pack_size=pack_size
                     )
                     stock_report = record_stock_additions(
                         [(product, 0)], actor=request.user, tenant_owner=tenant
@@ -2167,6 +2277,27 @@ def product_list_view(request):
                     return redirect('products')
                 prod.cost_price = new_cost
                 prod.selling_price = new_sell
+                sale_mode = request.POST.get('sale_mode', prod.sale_mode)
+                wholesale_unit = request.POST.get('wholesale_unit', prod.wholesale_unit)
+                wholesale_price_raw = request.POST.get('wholesale_price', '').strip()
+                wholesale_price = Decimal(wholesale_price_raw) if wholesale_price_raw else None
+                try:
+                    pack_size = int(request.POST.get('pack_size', prod.pack_size))
+                except (TypeError, ValueError):
+                    pack_size = prod.pack_size
+                if sale_mode not in dict(Product.SALE_MODE_CHOICES):
+                    messages.error(request, "Invalid sales channel.")
+                    return redirect('products')
+                if wholesale_unit not in dict(Product.WHOLESALE_UNIT_CHOICES):
+                    messages.error(request, "Invalid wholesale unit.")
+                    return redirect('products')
+                if sale_mode in ('WHOLESALE', 'BOTH') and wholesale_price is None:
+                    messages.error(request, "Wholesale price is required for wholesale products.")
+                    return redirect('products')
+                prod.sale_mode = sale_mode
+                prod.wholesale_unit = wholesale_unit
+                prod.wholesale_price = wholesale_price
+                prod.pack_size = max(1, pack_size)
                 prod.stock_quantity = int(request.POST.get('stock_quantity', 0))
                 prod.min_stock_level = int(request.POST.get('min_stock_level', 5))
                 prod.description = request.POST.get('description')
@@ -2295,6 +2426,15 @@ def sales_history_view(request):
     payment_method = request.GET.get('payment_method')
     search_query = request.GET.get('search')
     shop_id = request.GET.get('shop_id')
+    wholesale_access = has_wholesale_access(request.user)
+    default_sale_mode_filter = 'BOTH' if wholesale_access else 'RETAIL'
+    sale_mode_filter = request.GET.get('sale_mode_filter', default_sale_mode_filter)
+    if sale_mode_filter not in ('RETAIL', 'WHOLESALE', 'BOTH'):
+        sale_mode_filter = default_sale_mode_filter
+    upgrade_notice = not wholesale_access and sale_mode_filter != 'RETAIL'
+    if upgrade_notice:
+        sale_mode_filter = 'RETAIL'
+        messages.info(request, WHOLESALE_UPGRADE_MESSAGE)
 
     if start_date:
         sales = sales.filter(timestamp__date__gte=start_date)
@@ -2311,6 +2451,8 @@ def sales_history_view(request):
             sales = sales.filter(shop_id=shop_id, shop__tenant_owner=tenant)
         else:
             sales = sales.filter(shop_id=shop_id)
+    if sale_mode_filter in ('RETAIL', 'WHOLESALE'):
+        sales = sales.filter(sale_mode=sale_mode_filter)
 
     # Filter dropdowns lists
     if is_user_admin:
@@ -2350,6 +2492,8 @@ def sales_history_view(request):
         'cashiers': cashiers,
         'shops': shops,
         'payment_choices': payment_choices,
+        'sale_mode_filter': sale_mode_filter,
+        'wholesale_access': wholesale_access,
         'is_admin': is_user_admin,
         'is_manager': is_manager(request.user),
     }
@@ -2520,6 +2664,15 @@ def export_sales_csv(request):
     payment_method = request.GET.get('payment_method')
     search_query = request.GET.get('search')
     shop_id = request.GET.get('shop_id')
+    wholesale_access = has_wholesale_access(request.user)
+    requested_sale_mode_filter = request.GET.get('sale_mode_filter')
+    if not wholesale_access and requested_sale_mode_filter in ('WHOLESALE', 'BOTH'):
+        messages.info(request, WHOLESALE_UPGRADE_MESSAGE)
+        return redirect('sales_history')
+    default_sale_mode_filter = 'BOTH' if wholesale_access else 'RETAIL'
+    sale_mode_filter = request.GET.get('sale_mode_filter', default_sale_mode_filter)
+    if sale_mode_filter not in ('RETAIL', 'WHOLESALE', 'BOTH'):
+        sale_mode_filter = default_sale_mode_filter
 
     if start_date:
         sales = sales.filter(timestamp__date__gte=start_date)
@@ -2536,6 +2689,8 @@ def export_sales_csv(request):
             sales = sales.filter(shop_id=shop_id, shop__tenant_owner=tenant)
         else:
             sales = sales.filter(shop_id=shop_id)
+    if sale_mode_filter in ('RETAIL', 'WHOLESALE'):
+        sales = sales.filter(sale_mode=sale_mode_filter)
 
     response = HttpResponse(content_type='text/csv')
     response['Content-Disposition'] = f'attachment; filename="sales_report_{datetime.now().strftime("%Y%m%d")}.csv"'
@@ -2573,7 +2728,7 @@ def export_wholesale_catalog_csv(request):
     tenant = get_tenant_scope(request.user)
     user_profile = request.user.profile
     if not has_wholesale_access(request.user):
-        messages.info(request, 'Wholesale features are not included with the Standard plan.')
+        messages.info(request, 'Switch to a Standard, Premium, or Golden Premium plan to use Wholesale features.')
         return redirect('dashboard')
     is_user_admin = is_admin(request.user)
     user_shop = user_profile.shop
@@ -2654,12 +2809,11 @@ def staff_management_view(request):
     if request.user.is_superuser:
         return redirect('admin_panel')
 
-    if request.method == 'POST':
-        action = request.POST.get('action')
     user_profile = request.user.profile
     is_user_admin = is_admin(request.user)
     user_shop = user_profile.shop
     tenant = get_tenant_scope(request.user)
+    action = request.POST.get('action') if request.method == 'POST' else None
 
     # Fetch users list based on role
     # Admin sees all; Manager sees only cashiers in their shop
@@ -2688,36 +2842,35 @@ def staff_management_view(request):
         'is_admin': is_user_admin,
         'is_manager': is_manager(request.user),
     }
-    if request.method == 'POST':
 
-    # Create/Edit/Delete Cashier/Manager accounts
+    if request.method == 'POST':
         if action == 'add_staff':
             username = request.POST.get('username', '').strip().lower()
             email = request.POST.get('email', '').strip()
-            # Validate email domain against allowed list
             allowed_domains = {'gmail.com', 'icloud.com', 'hotmail.com', 'outlook.com'}
             domain = email.split('@')[-1].lower() if '@' in email else ''
-            if domain not in allowed_domains:
+            if email and domain not in allowed_domains:
                 messages.error(request, "Registration is only allowed with Gmail, iCloud, Hotmail, or Outlook email addresses.")
-                return render(request, 'register.html')
+                return redirect('staff_management')
+
             password = request.POST.get('password')
-            confirm_password = request.POST.get('confirm_password')
-            business_name = request.POST.get('business_name', '').strip()
-            business_type = request.POST.get('business_type', 'GENERAL')
-            plan = request.POST.get('plan', 'FREE')
-            tenant_type = request.POST.get('tenant_type', 'RETAIL')
-            kyc_document_type = request.POST.get('kyc_document_type', '').strip()
-            kyc_document_number = request.POST.get('kyc_document_number', '').strip()
+            first_name = request.POST.get('first_name', '').strip()
+            last_name = request.POST.get('last_name', '').strip()
             shop_id = request.POST.get('shop_id')
-            # Validate authorization rules
+
             if not is_user_admin:
                 role = 'CASHIER'
                 staff_shop = user_shop
             else:
+                role = request.POST.get('role', 'CASHIER')
+                if role not in dict(UserProfile.ROLES):
+                    messages.error(request, "Invalid staff role.")
+                    return redirect('staff_management')
                 if tenant:
                     staff_shop = get_object_or_404(Shop, id=shop_id, tenant_owner=tenant) if shop_id else None
                 else:
                     staff_shop = get_object_or_404(Shop, id=shop_id) if shop_id else None
+
             if not staff_shop and role != 'ADMIN':
                 messages.error(request, "Staff creation failed. A shop assignment is required.")
                 return redirect('staff_management')
@@ -2727,7 +2880,7 @@ def staff_management_view(request):
             if User.objects.filter(username=username).exists():
                 messages.error(request, f"User '{username}' already exists.")
                 return redirect('staff_management')
-            # Plan limit checks
+
             if tenant and tenant.profile.plan == 'FREE':
                 if role == 'MANAGER':
                     manager_count = UserProfile.objects.filter(tenant_owner=tenant, role='MANAGER').count()
@@ -2739,11 +2892,11 @@ def staff_management_view(request):
                     if cashier_count >= 1:
                         messages.error(request, "Free plan limit reached: Maximum 1 Cashier allowed. Please upgrade to Premium.")
                         return redirect('staff_management')
-            # Create User with optional first/last name
+
             new_user = User.objects.create_user(
                 username=username, email=email, password=password,
+                first_name=first_name, last_name=last_name,
             )
-            # Set role and shop
             profile = new_user.profile
             profile.role = role
             profile.tenant_owner = tenant if tenant else new_user
@@ -2751,10 +2904,8 @@ def staff_management_view(request):
             profile.save()
             messages.success(request, f"Staff user '{username}' created successfully.")
             return redirect('staff_management')
-        action = request.POST.get('action')
 
-        
-        if action == 'edit_staff':
+        elif action == 'edit_staff':
             profile_id = request.POST.get('profile_id')
             if is_user_admin:
                 if tenant:
@@ -2768,45 +2919,41 @@ def staff_management_view(request):
                     profile_to_edit = get_object_or_404(UserProfile, id=profile_id, shop=user_shop, role='CASHIER')
 
             email = request.POST.get('email', '').strip()
-        # Validate email domain against allowed list
-        allowed_domains = {'gmail.com', 'icloud.com', 'hotmail.com', 'outlook.com'}
-        domain = email.split('@')[-1].lower() if '@' in email else ''
-        if domain not in allowed_domains:
-            messages.error(request, "Registration is only allowed with Gmail, iCloud, Hotmail, or Outlook email addresses.")
-            return render(request, 'register.html')
-        password = request.POST.get('password')
-        confirm_password = request.POST.get('confirm_password')
-        business_name = request.POST.get('business_name', '').strip()
-        business_type = request.POST.get('business_type', 'GENERAL')
-        plan = request.POST.get('plan', 'FREE')
-        tenant_type = request.POST.get('tenant_type', 'RETAIL')
-        kyc_document_type = request.POST.get('kyc_document_type', '').strip()
-        kyc_document_number = request.POST.get('kyc_document_number', '').strip()
+            allowed_domains = {'gmail.com', 'icloud.com', 'hotmail.com', 'outlook.com'}
+            domain = email.split('@')[-1].lower() if '@' in email else ''
+            if email and domain not in allowed_domains:
+                messages.error(request, "Registration is only allowed with Gmail, iCloud, Hotmail, or Outlook email addresses.")
+                return redirect('staff_management')
 
+            password = request.POST.get('password')
+            profile_to_edit.user.email = email
+            if password:
+                profile_to_edit.user.set_password(password)
+            profile_to_edit.user.save()
 
-            # Extract optional fields for editing
-        role = request.POST.get('role')
-        shop_id = request.POST.get('shop_id')
+            if is_user_admin:
+                role = request.POST.get('role')
+                shop_id = request.POST.get('shop_id')
+                if role:
+                    if role not in dict(UserProfile.ROLES):
+                        messages.error(request, "Invalid staff role.")
+                        return redirect('staff_management')
+                    profile_to_edit.role = role
 
-        profile_to_edit.user.email = email
-        if password:
-            profile_to_edit.user.set_password(password)
-        profile_to_edit.user.save()
-
-        if is_user_admin:
-            if role:
-                profile_to_edit.role = role
-            if shop_id:
-                if tenant:
-                    profile_to_edit.shop = get_object_or_404(Shop, id=shop_id, tenant_owner=tenant)
+                if profile_to_edit.role == 'ADMIN':
+                    profile_to_edit.shop = None
+                elif shop_id:
+                    if tenant:
+                        profile_to_edit.shop = get_object_or_404(Shop, id=shop_id, tenant_owner=tenant)
+                    else:
+                        profile_to_edit.shop = get_object_or_404(Shop, id=shop_id)
                 else:
-                    profile_to_edit.shop = get_object_or_404(Shop, id=shop_id)
-            elif role == 'ADMIN':
-                profile_to_edit.shop = None
-
+                    messages.error(request, "A shop assignment is required for Manager and Cashier staff.")
+                    return redirect('staff_management')
 
             profile_to_edit.save()
             messages.success(request, f"Profile for '{profile_to_edit.user.username}' updated successfully.")
+            return redirect('staff_management')
 
         elif action == 'delete_staff':
             profile_id = request.POST.get('profile_id')
@@ -2846,66 +2993,7 @@ def shop_management_view(request):
         shops = Shop.objects.all().order_by('name')
         managers = User.objects.filter(profile__role__in=['ADMIN', 'MANAGER']).order_by('username')
 
-        if action == 'add_staff':
-            username = request.POST.get('username', '').strip().lower()
-            email = request.POST.get('email', '').strip()
-            # Validate email domain against allowed list
-            allowed_domains = {'gmail.com', 'icloud.com', 'hotmail.com', 'outlook.com'}
-            domain = email.split('@')[-1].lower() if '@' in email else ''
-            if domain not in allowed_domains:
-                messages.error(request, "Registration is only allowed with Gmail, iCloud, Hotmail, or Outlook email addresses.")
-                return render(request, 'register.html')
-            password = request.POST.get('password')
-            confirm_password = request.POST.get('confirm_password')
-            business_name = request.POST.get('business_name', '').strip()
-            business_type = request.POST.get('business_type', 'GENERAL')
-            plan = request.POST.get('plan', 'FREE')
-            tenant_type = request.POST.get('tenant_type', 'RETAIL')
-            kyc_document_type = request.POST.get('kyc_document_type', '').strip()
-            kyc_document_number = request.POST.get('kyc_document_number', '').strip()
-            shop_id = request.POST.get('shop_id')
-            # Validate authorization rules
-            if not is_user_admin:
-                role = 'CASHIER'
-                staff_shop = user_shop
-            else:
-                if tenant:
-                    staff_shop = get_object_or_404(Shop, id=shop_id, tenant_owner=tenant) if shop_id else None
-                else:
-                    staff_shop = get_object_or_404(Shop, id=shop_id) if shop_id else None
-            if not staff_shop and role != 'ADMIN':
-                messages.error(request, "Staff creation failed. A shop assignment is required.")
-                return redirect('staff_management')
-            if not username or not password:
-                messages.error(request, "Username and Password are required fields.")
-                return redirect('staff_management')
-            if User.objects.filter(username=username).exists():
-                messages.error(request, f"User '{username}' already exists.")
-                return redirect('staff_management')
-            # Plan limit checks
-            if tenant and tenant.profile.plan == 'FREE':
-                if role == 'MANAGER':
-                    manager_count = UserProfile.objects.filter(tenant_owner=tenant, role='MANAGER').count()
-                    if manager_count >= 1:
-                        messages.error(request, "Free plan limit reached: Maximum 1 Manager allowed. Please upgrade to Premium.")
-                        return redirect('staff_management')
-                elif role == 'CASHIER':
-                    cashier_count = UserProfile.objects.filter(tenant_owner=tenant, role='CASHIER').count()
-                    if cashier_count >= 1:
-                        messages.error(request, "Free plan limit reached: Maximum 1 Cashier allowed. Please upgrade to Premium.")
-                        return redirect('staff_management')
-            # Create User with optional first/last name
-            new_user = User.objects.create_user(
-                username=username, email=email, password=password,
-            )
-            # Set role and shop
-            profile = new_user.profile
-            profile.role = role
-            profile.tenant_owner = tenant if tenant else new_user
-            profile.shop = staff_shop
-            profile.save()
-            messages.success(request, f"Staff user '{username}' created successfully.")
-            return redirect('staff_management')
+    if request.method == 'POST':
         action = request.POST.get('action')
 
         if action == 'add_shop':
@@ -3022,9 +3110,7 @@ def mark_notification_read_api(request):
         return JsonResponse({'error': 'Missing notification_id'}, status=400)
 
     if str(notification_id).lower() == 'all':
-        tenant_user = request.user
-        if hasattr(request.user, 'profile') and request.user.profile.tenant_owner:
-            tenant_user = request.user.profile.tenant_owner
+        tenant_user = get_notification_tenant(request.user)
 
         unread_notifs = AdminNotification.objects.filter(
             is_active=True
@@ -3050,9 +3136,7 @@ def mark_notification_read_api(request):
 @login_required
 def get_unread_notifications_api(request):
     """API to fetch unread admin notifications for client-side push / polling."""
-    tenant_user = request.user
-    if hasattr(request.user, 'profile') and request.user.profile.tenant_owner:
-        tenant_user = request.user.profile.tenant_owner
+    tenant_user = get_notification_tenant(request.user)
 
     qs = AdminNotification.objects.filter(
         is_active=True
@@ -3081,6 +3165,64 @@ def get_unread_notifications_api(request):
         'unread_count': len(unread_items),
         'notifications': unread_items,
     })
+
+
+@login_required
+def push_subscription_api(request):
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+    if not getattr(settings, 'WEB_PUSH_ENABLED', False):
+        return JsonResponse({'error': 'Push notifications are not configured.'}, status=503)
+
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return JsonResponse({'error': 'Invalid JSON body.'}, status=400)
+
+    subscription = data.get('subscription', data)
+    if not isinstance(subscription, dict):
+        return JsonResponse({'error': 'A push subscription is required.'}, status=400)
+    endpoint = subscription.get('endpoint')
+    keys = subscription.get('keys')
+    if not isinstance(endpoint, str) or not isinstance(keys, dict):
+        return JsonResponse({'error': 'The push subscription is incomplete.'}, status=400)
+    p256dh = keys.get('p256dh')
+    auth = keys.get('auth')
+    try:
+        endpoint_parts = urlsplit(endpoint)
+        endpoint_port = endpoint_parts.port
+    except ValueError:
+        return JsonResponse({'error': 'The push subscription is invalid.'}, status=400)
+    endpoint_host = (endpoint_parts.hostname or '').lower()
+    trusted_push_host = (
+        endpoint_host in PUSH_SERVICE_HOSTS
+        or endpoint_host == 'notify.windows.com'
+        or endpoint_host.endswith('.notify.windows.com')
+    )
+    if (
+        endpoint_parts.scheme != 'https'
+        or not endpoint_parts.netloc
+        or endpoint_port not in (None, 443)
+        or not trusted_push_host
+        or len(endpoint) > 2048
+        or not isinstance(p256dh, str)
+        or not isinstance(auth, str)
+        or not p256dh
+        or not auth
+        or len(p256dh) > 255
+        or len(auth) > 255
+    ):
+        return JsonResponse({'error': 'The push subscription is invalid.'}, status=400)
+
+    PushSubscription.objects.update_or_create(
+        endpoint=endpoint,
+        defaults={
+            'user': request.user,
+            'p256dh': p256dh,
+            'auth': auth,
+        },
+    )
+    return JsonResponse({'status': 'success'})
 
 
 @login_required
@@ -3539,10 +3681,10 @@ def expired_products_view(request):
     today = timezone.localdate()
 
     if tenant:
-        base_qs = Product.objects.filter(is_active=True, expiry_date__lt=today, shop__tenant_owner=tenant)
+        base_qs = Product.objects.filter(is_active=True, expiry_date__lte=today, shop__tenant_owner=tenant)
         all_categories = Category.objects.filter(tenant_owner=tenant)
     else:
-        base_qs = Product.objects.filter(is_active=True, expiry_date__lt=today)
+        base_qs = Product.objects.filter(is_active=True, expiry_date__lte=today)
         all_categories = Category.objects.all()
 
     # Category filter

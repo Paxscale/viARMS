@@ -225,7 +225,7 @@
                                 </td>
                                 {% if is_admin or is_manager %}
                                 <td style="text-align: right; white-space: nowrap;">
-                                     <button class="btn btn-secondary btn-sm" onclick="editProductPopup('{{ p.id }}', '{{ p.name|escapejs }}', '{{ p.sku|escapejs }}', '{{ p.category.id }}', '{{ p.cost_price }}', '{{ p.selling_price }}', '{{ p.stock_quantity }}', '{{ p.min_stock_level }}', '{{ p.description|escapejs }}', '{{ p.expiry_date|date:'Y-m-d' }}', '{{ p.shop.id }}', '{{ p.dosage_form|escapejs }}', '{{ p.generic_name|escapejs }}', '{{ p.prescription_required }}', '{{ p.author|escapejs }}', '{{ p.publisher|escapejs }}', '{{ p.isbn|escapejs }}', '{{ p.color|escapejs }}', '{{ p.size|escapejs }}', '{{ p.warranty_period|escapejs }}', '{{ p.manufacturer|escapejs }}', '{{ p.strength|escapejs }}', '{{ p.batch_number|escapejs }}', '{{ p.nafdac_reg_no|escapejs }}', '{{ p.storage_conditions|escapejs }}', '{{ p.material|escapejs }}', '{% if p.image %}{{ p.image.url|escapejs }}{% endif %}')">
+                                     <button class="btn btn-secondary btn-sm" onclick="editProductPopup('{{ p.id }}', '{{ p.name|escapejs }}', '{{ p.sku|escapejs }}', '{{ p.category.id }}', '{{ p.cost_price }}', '{{ p.selling_price }}', '{{ p.stock_quantity }}', '{{ p.min_stock_level }}', '{{ p.description|escapejs }}', '{{ p.expiry_date|date:'Y-m-d' }}', '{{ p.shop.id }}', '{{ p.dosage_form|escapejs }}', '{{ p.generic_name|escapejs }}', '{{ p.prescription_required }}', '{{ p.author|escapejs }}', '{{ p.publisher|escapejs }}', '{{ p.isbn|escapejs }}', '{{ p.color|escapejs }}', '{{ p.size|escapejs }}', '{{ p.warranty_period|escapejs }}', '{{ p.manufacturer|escapejs }}', '{{ p.strength|escapejs }}', '{{ p.batch_number|escapejs }}', '{{ p.nafdac_reg_no|escapejs }}', '{{ p.storage_conditions|escapejs }}', '{{ p.material|escapejs }}', '{% if p.image %}{{ p.image.url|escapejs }}{% endif %}', '{{ p.sale_mode }}', '{{ p.wholesale_price|default:'' }}', '{{ p.wholesale_unit }}', '{{ p.pack_size }}')">
                                         <i data-lucide="edit" style="width: 12px; height: 12px;"></i>
                                     </button>
                                     <form method="POST" style="display: inline-block;" onsubmit="return confirm('Are you sure you want to delete this product? This will preserve its sales history.');">
@@ -417,13 +417,39 @@
                     <input type="number" name="cost_price" id="prod-cost" class="form-control" step="0.01" min="0" required placeholder="0.00">
                 </div>
                 <div class="form-group">
-                    <label for="prod-sell" class="form-label">Selling Price (₦)</label>
+                    <label for="prod-sell" class="form-label">Retail Selling Price (₦)</label>
                     <input type="number" name="selling_price" id="prod-sell" class="form-control" step="0.01" min="0" required placeholder="0.00">
                 </div>
                 <div class="form-group">
                     <label for="prod-qty" class="form-label">Initial Stock</label>
                     <input type="number" name="stock_quantity" id="prod-qty" class="form-control" min="0" required placeholder="0">
                 </div>
+            </div>
+
+            <div class="form-row-grid-3" style="gap: 0.75rem;">
+                <div class="form-group">
+                    <label for="prod-sale-mode" class="form-label">Sales Channel</label>
+                    <select name="sale_mode" id="prod-sale-mode" class="form-control">
+                        <option value="RETAIL">Retail only</option>
+                        <option value="WHOLESALE">Wholesale only</option>
+                        <option value="BOTH">Retail and wholesale</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="prod-wholesale-price" class="form-label">Wholesale Price (₦)</label>
+                    <input type="number" name="wholesale_price" id="prod-wholesale-price" class="form-control" step="0.01" min="0" placeholder="0.00">
+                </div>
+                <div class="form-group">
+                    <label for="prod-wholesale-unit" class="form-label">Wholesale Unit</label>
+                    <select name="wholesale_unit" id="prod-wholesale-unit" class="form-control">
+                        <option value="PIECE">Pieces</option>
+                        <option value="PACK">Packs</option>
+                    </select>
+                </div>
+            </div>
+            <div class="form-group">
+                <label for="prod-pack-size" class="form-label">Units in One Pack</label>
+                <input type="number" name="pack_size" id="prod-pack-size" class="form-control" min="1" value="1">
             </div>
 
             <div class="form-group">
@@ -762,13 +788,39 @@
                     <input type="number" name="cost_price" id="edit-prod-cost" class="form-control" step="0.01" min="0" required>
                 </div>
                 <div class="form-group">
-                    <label for="edit-prod-sell" class="form-label">Selling Price (₦)</label>
+                    <label for="edit-prod-sell" class="form-label">Retail Selling Price (₦)</label>
                     <input type="number" name="selling_price" id="edit-prod-sell" class="form-control" step="0.01" min="0" required>
                 </div>
                 <div class="form-group">
                     <label for="edit-prod-qty" class="form-label">Stock Quantity</label>
                     <input type="number" name="stock_quantity" id="edit-prod-qty" class="form-control" min="0" required>
                 </div>
+            </div>
+
+            <div class="form-row-grid-3" style="gap: 0.75rem;">
+                <div class="form-group">
+                    <label for="edit-prod-sale-mode" class="form-label">Sales Channel</label>
+                    <select name="sale_mode" id="edit-prod-sale-mode" class="form-control">
+                        <option value="RETAIL">Retail only</option>
+                        <option value="WHOLESALE">Wholesale only</option>
+                        <option value="BOTH">Retail and wholesale</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="edit-prod-wholesale-price" class="form-label">Wholesale Price (₦)</label>
+                    <input type="number" name="wholesale_price" id="edit-prod-wholesale-price" class="form-control" step="0.01" min="0">
+                </div>
+                <div class="form-group">
+                    <label for="edit-prod-wholesale-unit" class="form-label">Wholesale Unit</label>
+                    <select name="wholesale_unit" id="edit-prod-wholesale-unit" class="form-control">
+                        <option value="PIECE">Pieces</option>
+                        <option value="PACK">Packs</option>
+                    </select>
+                </div>
+            </div>
+            <div class="form-group">
+                <label for="edit-prod-pack-size" class="form-label">Units in One Pack</label>
+                <input type="number" name="pack_size" id="edit-prod-pack-size" class="form-control" min="1" value="1">
             </div>
 
             <div class="form-group">
@@ -1016,7 +1068,8 @@
 
     function editProductPopup(id, name, sku, categoryId, cost, sell, qty, min, desc, expiry, shopId,
                              dosageForm, genericName, rxRequired, author, publisher, isbn, color, size, warranty,
-                             manufacturer, strength, batchNumber, nafdacRegNo, storageConditions, material, imageUrl) {
+                             manufacturer, strength, batchNumber, nafdacRegNo, storageConditions, material, imageUrl,
+                             saleMode, wholesalePrice, wholesaleUnit, packSize) {
         document.getElementById('edit-prod-id').value = id;
         document.getElementById('edit-prod-name').value = name;
         const skuField = document.getElementById('edit-prod-sku');
@@ -1027,6 +1080,15 @@
         document.getElementById('edit-prod-qty').value = qty;
         document.getElementById('edit-prod-min').value = min;
         document.getElementById('edit-prod-desc').value = desc !== 'None' ? desc : '';
+
+        const saleModeField = document.getElementById('edit-prod-sale-mode');
+        if (saleModeField) saleModeField.value = saleMode || 'RETAIL';
+        const wholesalePriceField = document.getElementById('edit-prod-wholesale-price');
+        if (wholesalePriceField) wholesalePriceField.value = wholesalePrice && wholesalePrice !== 'None' ? wholesalePrice : '';
+        const wholesaleUnitField = document.getElementById('edit-prod-wholesale-unit');
+        if (wholesaleUnitField) wholesaleUnitField.value = wholesaleUnit || 'PIECE';
+        const packSizeField = document.getElementById('edit-prod-pack-size');
+        if (packSizeField) packSizeField.value = packSize || 1;
 
         // Expiry & Shop Fields
         const expiryField = document.getElementById('edit-prod-expiry');

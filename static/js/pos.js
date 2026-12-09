@@ -459,7 +459,7 @@ function renderCatalog() {
                         ${businessSubtext}
                     </div>
                     <div class="product-card-summary">
-                        <span class="product-card-price">₦${parseFloat(product.selling_price).toFixed(2)}</span>
+                        <span class="product-card-price">₦${parseFloat(product.selling_price).toFixed(2)}${wholesaleMode ? (product.wholesale_unit === 'PACK' ? ` / pack (${product.pack_size} pcs)` : ' / piece') : ''}</span>
                         <span class="product-card-stock" style="color: ${stockColor}; font-weight: 500;">${stockLabel}</span>
                     </div>
                 </div>
@@ -505,12 +505,14 @@ function addToCart(productId) {
     const cartItem = cart.find(item => item.product_id === productId);
 
     if (cartItem) {
-        if (cartItem.qty + 1 > product.stock_quantity) {
-            showNotification(`Cannot add more. Only ${product.stock_quantity} available in inventory.`, 'error');
+        const stockMultiplier = wholesaleMode && product.wholesale_unit === 'PACK' ? product.pack_size : 1;
+        if ((cartItem.qty + 1) * stockMultiplier > product.stock_quantity) {
+            showNotification(`Cannot add more. Only ${Math.floor(product.stock_quantity / stockMultiplier)} ${wholesaleMode && product.wholesale_unit === 'PACK' ? 'packs' : 'units'} available.`, 'error');
             return;
         }
         cartItem.qty += 1;
     } else {
+        const stockMultiplier = wholesaleMode && product.wholesale_unit === 'PACK' ? product.pack_size : 1;
         cart.push({
             product_id: product.id,
             name: product.name,
@@ -518,7 +520,9 @@ function addToCart(productId) {
             batch_number: product.batch_number,
             price: parseFloat(product.selling_price),
             qty: 1,
-            max_stock: product.stock_quantity
+            max_stock: Math.floor(product.stock_quantity / stockMultiplier),
+            stock_multiplier: stockMultiplier,
+            wholesale_unit: product.wholesale_unit
         });
     }
 
@@ -662,6 +666,8 @@ function submitCheckout() {
     lucide.createIcons();
 
     const payload = {
+        shop_id: selectedShopId,
+        sale_mode: wholesaleMode ? 'WHOLESALE' : 'RETAIL',
         items: cart.map(item => ({
             product_id: item.product_id,
             quantity: item.qty
@@ -683,7 +689,7 @@ function submitCheckout() {
             cart.forEach(item => {
                 const catalogProd = productsData.find(p => p.id === item.product_id);
                 if (catalogProd) {
-                    catalogProd.stock_quantity -= item.qty;
+                    catalogProd.stock_quantity -= item.qty * (item.stock_multiplier || 1);
                     catalogProd.is_low_stock = catalogProd.stock_quantity <= catalogProd.min_stock_level;
                 }
             });
@@ -751,7 +757,7 @@ function submitCheckout() {
             cart.forEach(item => {
                 const catalogProd = productsData.find(p => p.id === item.product_id);
                 if (catalogProd) {
-                    catalogProd.stock_quantity -= item.qty;
+                    catalogProd.stock_quantity -= item.qty * (item.stock_multiplier || 1);
                     catalogProd.is_low_stock = catalogProd.stock_quantity <= catalogProd.min_stock_level;
                 }
             });

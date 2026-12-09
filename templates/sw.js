@@ -1,5 +1,5 @@
 // viARMS Progressive Web App Service Worker
-const CACHE_NAME = 'viarms-pwa-v4';
+const CACHE_NAME = 'viarms-pwa-v5';
 
 // Essential assets to cache for offline usage
 const PRECACHE_ASSETS = [
@@ -123,4 +123,42 @@ self.addEventListener('sync', (event) => {
       })
     );
   }
+});
+
+self.addEventListener('push', (event) => {
+  let payload = {};
+  try {
+    payload = event.data ? event.data.json() : {};
+  } catch (error) {
+    payload = { body: event.data ? event.data.text() : '' };
+  }
+  const title = payload.title || 'viARMS notification';
+  const options = {
+    body: payload.body || 'You have a new update.',
+    icon: '/static/icons/icon-192.png',
+    badge: '/static/icons/icon-192.png',
+    data: { url: payload.url || '/dashboard/' }
+  };
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const requestedUrl = event.notification.data && event.notification.data.url;
+  let targetUrl = new URL('/dashboard/', self.location.origin);
+  if (requestedUrl) {
+    const candidate = new URL(requestedUrl, self.location.origin);
+    if (candidate.origin === self.location.origin) targetUrl = candidate;
+  }
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if (new URL(client.url).origin === self.location.origin) {
+          client.navigate(targetUrl.href);
+          return client.focus();
+        }
+      }
+      return self.clients.openWindow(targetUrl.href);
+    })
+  );
 });

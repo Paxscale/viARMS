@@ -40,6 +40,16 @@
                 </select>
             </div>
             {% endif %}
+
+            {% if wholesale_access %}
+            <div style="min-width: 170px;">
+                <select name="sale_mode_filter" class="form-control" onchange="document.getElementById('dashboard-filter-form').submit()" title="Filter sales by channel">
+                    <option value="RETAIL" {% if sale_mode_filter == 'RETAIL' %}selected{% endif %}>Retail Sales Only</option>
+                    <option value="WHOLESALE" {% if sale_mode_filter == 'WHOLESALE' %}selected{% endif %}>Wholesale Sales Only</option>
+                    <option value="BOTH" {% if sale_mode_filter == 'BOTH' %}selected{% endif %}>Retail + Wholesale</option>
+                </select>
+            </div>
+            {% endif %}
             
             <div style="display: flex; gap: 0.5rem; align-items: center; background: var(--bg-surface-solid); padding: 0.25rem; border-radius: 8px; border: 1px solid var(--border-color);">
                 <input type="date" name="start_date" class="form-control" value="{{ start_date }}" style="border: none; background: transparent; padding: 0.25rem 0.5rem;" onchange="document.getElementById('dashboard-filter-form').submit()">
@@ -108,7 +118,7 @@
         </div>
         <div class="metric-title">Period Wholesale Revenue</div>
         <div class="metric-value">₦{{ today_revenue|floatformat:2 }}</div>
-        <div class="metric-subtext">{{ today_count }} B2B orders · AOV: ₦{{ wholesale_metrics.avg_order_value|floatformat:2 }}</div>
+        <div class="metric-subtext">{{ today_count }} transactions · {{ wholesale_metrics.sales_frequency_per_day|floatformat:1 }} sales/day · AOV: ₦{{ wholesale_metrics.avg_order_value|floatformat:2 }}</div>
     </div>
 
     <div class="metric-card glass-panel" style="--glow-color: rgba(16, 185, 129, 0.2)">

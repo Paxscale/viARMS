@@ -38,6 +38,7 @@ urlpatterns = [
     path('shops/', views.shop_management_view, name='shops'),
     path('api/notifications/mark-read/', views.mark_notification_read_api, name='mark_notification_read_api'),
     path('api/notifications/unread/', views.get_unread_notifications_api, name='get_unread_notifications_api'),
+    path('api/push-subscriptions/', views.push_subscription_api, name='push_subscription_api'),
     path('products/category/<int:category_id>/', views.category_detail_view, name='category_detail'),
     path('products/expired/', views.expired_products_view, name='expired_products'),
     path('products/stock-batches/', views.stock_batches_view, name='stock_batches'),

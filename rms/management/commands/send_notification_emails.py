@@ -2,13 +2,19 @@
 
 from datetime import timedelta
 from io import BytesIO
+import json
+import logging
 
+from django.conf import settings
 from django.core.mail import EmailMessage, send_mail
 from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.utils import timezone
+from requests.exceptions import RequestException
 
-from rms.models import NotificationEmail, Product, StockInReport
+from rms.models import NotificationEmail, NotificationPushDelivery, Product, PushSubscription, StockInReport
+
+logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
@@ -24,6 +30,9 @@ class Command(BaseCommand):
                 status='PENDING', attempts=0, last_error='', next_attempt_at=timezone.now()
             )
             StockInReport.objects.filter(status='FAILED').update(
+                status='PENDING', attempts=0, last_error='', next_attempt_at=timezone.now()
+            )
+            NotificationPushDelivery.objects.filter(status='FAILED').update(
                 status='PENDING', attempts=0, last_error='', next_attempt_at=timezone.now()
             )
 
@@ -73,10 +82,120 @@ class Command(BaseCommand):
             limit=max(1, options['limit'])
         )
         stock_pending = StockInReport.objects.filter(status='PENDING').count()
+        push_sent, push_failed, push_pending, push_paused_reason = self._send_push_deliveries(
+            limit=max(1, options['limit'])
+        )
+        push_status = f" (delivery paused: {push_paused_reason})" if push_paused_reason else ''
         self.stdout.write(
             f"Notification emails sent: {sent}; permanently failed: {failed}; pending: {remaining}. "
-            f"Stock reports sent: {stock_sent}; permanently failed: {stock_failed}; pending: {stock_pending}."
+            f"Stock reports sent: {stock_sent}; permanently failed: {stock_failed}; pending: {stock_pending}. "
+            f"Push notifications sent: {push_sent}; permanently failed: {push_failed}; "
+            f"pending: {push_pending}{push_status}."
         )
+
+    def _send_push_deliveries(self, *, limit):
+        if not settings.VAPID_PUBLIC_KEY or not settings.VAPID_PRIVATE_KEY:
+            return 0, 0, NotificationPushDelivery.objects.filter(status='PENDING').count(), 'VAPID is not configured'
+        try:
+            from pywebpush import WebPushException, webpush
+        except ImportError:
+            return (
+                0,
+                0,
+                NotificationPushDelivery.objects.filter(status='PENDING').count(),
+                'pywebpush is not installed',
+            )
+
+        sent = failed = 0
+        due_ids = list(NotificationPushDelivery.objects.filter(
+            status='PENDING', next_attempt_at__lte=timezone.now()
+        ).order_by('created_at').values_list('id', flat=True)[:limit])
+
+        for delivery_id in due_ids:
+            with transaction.atomic():
+                delivery = NotificationPushDelivery.objects.select_for_update().select_related(
+                    'notification', 'user'
+                ).filter(
+                    pk=delivery_id, status='PENDING', next_attempt_at__lte=timezone.now()
+                ).first()
+                if not delivery:
+                    continue
+                subscriptions = list(PushSubscription.objects.filter(user=delivery.user))
+                if not subscriptions:
+                    delivery.status = 'SKIPPED'
+                    delivery.last_error = 'No active browser push subscription.'
+                    delivery.save(update_fields=['status', 'last_error'])
+                    continue
+
+                delivery.attempts += 1
+                body = delivery.notification.message
+                payload = json.dumps({
+                    'title': delivery.notification.title,
+                    'body': body,
+                    'url': '/products/expired/' if delivery.notification.notification_type == 'URGENT' else '/products/',
+                })
+                delivered = False
+                retryable_errors = []
+                permanent_errors = []
+                expired_subscriptions = 0
+                for subscription in subscriptions:
+                    try:
+                        webpush(
+                            subscription_info={
+                                'endpoint': subscription.endpoint,
+                                'keys': {
+                                    'p256dh': subscription.p256dh,
+                                    'auth': subscription.auth,
+                                },
+                            },
+                            data=payload,
+                            vapid_private_key=settings.VAPID_PRIVATE_KEY,
+                            vapid_claims={'sub': settings.VAPID_SUBJECT},
+                            timeout=settings.WEB_PUSH_TIMEOUT,
+                        )
+                        delivered = True
+                    except (WebPushException, RequestException) as exc:
+                        response = exc.response
+                        status_code = response.status_code if response is not None else None
+                        error = str(exc)[:500]
+                        if status_code in (404, 410):
+                            subscription.delete()
+                            expired_subscriptions += 1
+                        elif status_code is None or status_code == 429 or status_code >= 500:
+                            retryable_errors.append(error)
+                        else:
+                            permanent_errors.append(error)
+
+                if delivered:
+                    delivery.status = 'SENT'
+                    delivery.sent_at = timezone.now()
+                    delivery.last_error = '; '.join(retryable_errors + permanent_errors)[:2000]
+                    sent += 1
+                elif retryable_errors and delivery.attempts < 5:
+                    delivery.last_error = '; '.join(retryable_errors)[:2000]
+                    delivery.next_attempt_at = timezone.now() + timedelta(
+                        minutes=2 ** delivery.attempts
+                    )
+                elif expired_subscriptions == len(subscriptions) and not permanent_errors:
+                    delivery.status = 'SKIPPED'
+                    delivery.last_error = 'All browser push subscriptions have expired.'
+                else:
+                    errors = retryable_errors + permanent_errors
+                    delivery.last_error = '; '.join(errors)[:2000]
+                    delivery.status = 'FAILED'
+                    failed += 1
+                delivery.save(update_fields=[
+                    'attempts', 'status', 'sent_at', 'last_error', 'next_attempt_at'
+                ])
+                if retryable_errors or permanent_errors:
+                    logger.warning(
+                        'Push delivery %s had endpoint errors: %s',
+                        delivery.pk,
+                        delivery.last_error,
+                    )
+
+        pending = NotificationPushDelivery.objects.filter(status='PENDING').count()
+        return sent, failed, pending, ''
 
     def _send_stock_reports(self, *, limit):
         sent = failed = 0

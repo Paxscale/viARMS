@@ -1617,6 +1617,319 @@ class RMSModelsAndAPITests(TestCase):
         self.assertEqual(cashier.profile.shop, shop)
         self.assertEqual(cashier.profile.tenant_owner, owner)
 
+    def test_admin_can_add_and_reassign_staff_branch(self):
+        owner, owner_profile, shop = self.create_tenant('staff_assignment_owner')
+        other_shop = Shop.objects.create(name='Second Assignment Branch', tenant_owner=owner)
+        client = Client()
+        self.assertTrue(client.login(username='staff_assignment_owner', password='tenant123'))
+
+        response = client.post(reverse('staff_management'), {
+            'action': 'add_staff',
+            'username': 'assigned_cashier',
+            'email': 'assigned@gmail.com',
+            'password': 'cashier123',
+            'first_name': 'Assigned',
+            'last_name': 'Cashier',
+            'role': 'CASHIER',
+            'shop_id': shop.id,
+        })
+        self.assertEqual(response.status_code, 302)
+
+        cashier = User.objects.get(username='assigned_cashier')
+        self.assertEqual(cashier.profile.shop, shop)
+        self.assertEqual(cashier.profile.tenant_owner, owner)
+        self.assertEqual(cashier.first_name, 'Assigned')
+        self.assertEqual(cashier.last_name, 'Cashier')
+
+        response = client.post(reverse('staff_management'), {
+            'action': 'edit_staff',
+            'profile_id': cashier.profile.id,
+            'email': 'assigned@outlook.com',
+            'role': 'MANAGER',
+            'shop_id': other_shop.id,
+        })
+        self.assertEqual(response.status_code, 302)
+
+        cashier.profile.refresh_from_db()
+        cashier.refresh_from_db()
+        self.assertEqual(cashier.profile.role, 'MANAGER')
+        self.assertEqual(cashier.profile.shop, other_shop)
+        self.assertEqual(cashier.email, 'assigned@outlook.com')
+
+    def test_tenant_admin_can_checkout_in_selected_shop(self):
+        owner, owner_profile, first_shop = self.create_tenant('cross_shop_owner')
+        second_shop = Shop.objects.create(name='Cross Shop Branch', tenant_owner=owner)
+        first_product = Product.objects.create(
+            name='First Branch Product',
+            sku='CROSS-FIRST',
+            shop=first_shop,
+            cost_price=Decimal('2.00'),
+            selling_price=Decimal('5.00'),
+            stock_quantity=10,
+        )
+        second_product = Product.objects.create(
+            name='Second Branch Product',
+            sku='CROSS-SECOND',
+            shop=second_shop,
+            cost_price=Decimal('3.00'),
+            selling_price=Decimal('7.00'),
+            stock_quantity=8,
+        )
+        client = Client()
+        self.assertTrue(client.login(username='cross_shop_owner', password='tenant123'))
+
+        pos_response = client.get(reverse('pos'), {'shop_id': second_shop.id})
+        self.assertEqual(pos_response.status_code, 200)
+        self.assertContains(pos_response, 'Cross Shop Branch')
+
+        checkout_response = client.post(
+            reverse('checkout_api'),
+            data=json.dumps({
+                'shop_id': second_shop.id,
+                'items': [{'product_id': second_product.id, 'quantity': 2}],
+                'payment_method': 'CASH',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(checkout_response.status_code, 200, checkout_response.content)
+        sale = Sale.objects.get(receipt_number=checkout_response.json()['receipt']['receipt_number'])
+        self.assertEqual(sale.shop, second_shop)
+        self.assertEqual(sale.cashier, owner)
+        second_product.refresh_from_db()
+        first_product.refresh_from_db()
+        self.assertEqual(second_product.stock_quantity, 6)
+        self.assertEqual(first_product.stock_quantity, 10)
+
+        wrong_shop_response = client.post(
+            reverse('checkout_api'),
+            data=json.dumps({
+                'shop_id': second_shop.id,
+                'items': [{'product_id': first_product.id, 'quantity': 1}],
+                'payment_method': 'CASH',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(wrong_shop_response.status_code, 404)
+
+    def test_wholesale_checkout_uses_pack_price_and_reduces_pack_units(self):
+        owner, owner_profile, shop = self.create_tenant('wholesale_checkout_owner')
+        owner_profile.plan = 'PREMIUM'
+        owner_profile.save()
+        product = Product.objects.create(
+            name='Wholesale Pack',
+            sku='WHOLE-PACK',
+            shop=shop,
+            cost_price=Decimal('100.00'),
+            selling_price=Decimal('150.00'),
+            wholesale_price=Decimal('1200.00'),
+            wholesale_unit='PACK',
+            pack_size=12,
+            sale_mode='BOTH',
+            stock_quantity=36,
+        )
+        client = Client()
+        self.assertTrue(client.login(username='wholesale_checkout_owner', password='tenant123'))
+        client.session['dashboard_mode'] = 'wholesale'
+        client.session.save()
+
+        pos_response = client.get(reverse('pos'))
+        self.assertEqual(pos_response.status_code, 200)
+        self.assertContains(pos_response, 'Wholesale Pack')
+
+        checkout_response = client.post(
+            reverse('checkout_api'),
+            data=json.dumps({
+                'shop_id': shop.id,
+                'sale_mode': 'WHOLESALE',
+                'items': [{'product_id': product.id, 'quantity': 2}],
+                'payment_method': 'CASH',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(checkout_response.status_code, 200, checkout_response.content)
+        sale = Sale.objects.get(receipt_number=checkout_response.json()['receipt']['receipt_number'])
+        sale_item = sale.items.get()
+        product.refresh_from_db()
+        self.assertEqual(sale.sale_mode, 'WHOLESALE')
+        self.assertEqual(sale_item.quantity, 2)
+        self.assertEqual(sale_item.units_quantity, 24)
+        self.assertEqual(sale_item.wholesale_unit, 'PACK')
+        self.assertEqual(sale.total_amount, Decimal('2400.00'))
+        self.assertEqual(product.stock_quantity, 12)
+
+    def test_dashboard_can_filter_retail_wholesale_and_both_by_date(self):
+        owner, owner_profile, shop = self.create_tenant('dashboard_channel_owner')
+        owner_profile.plan = 'PREMIUM'
+        owner_profile.save()
+        product = Product.objects.create(
+            name='Channel Filter Product',
+            sku='CHANNEL-FILTER',
+            shop=shop,
+            cost_price=Decimal('10.00'),
+            selling_price=Decimal('20.00'),
+            wholesale_price=Decimal('150.00'),
+            wholesale_unit='PACK',
+            pack_size=10,
+            sale_mode='BOTH',
+            stock_quantity=100,
+        )
+        retail_sale = Sale.objects.create(
+            receipt_number='CHANNEL-RETAIL',
+            subtotal=Decimal('40.00'),
+            tax_amount=Decimal('0.00'),
+            total_amount=Decimal('40.00'),
+            cashier=owner,
+            shop=shop,
+            sale_mode='RETAIL',
+        )
+        SaleItem.objects.create(
+            sale=retail_sale, product=product, quantity=2, units_quantity=2,
+            wholesale_unit='PIECE', unit_cost_price=Decimal('10.00'),
+            unit_price=Decimal('20.00'), subtotal=Decimal('40.00'),
+        )
+        wholesale_sale = Sale.objects.create(
+            receipt_number='CHANNEL-WHOLESALE',
+            subtotal=Decimal('150.00'),
+            tax_amount=Decimal('0.00'),
+            total_amount=Decimal('150.00'),
+            cashier=owner,
+            shop=shop,
+            sale_mode='WHOLESALE',
+        )
+        SaleItem.objects.create(
+            sale=wholesale_sale, product=product, quantity=1, units_quantity=10,
+            wholesale_unit='PACK', unit_cost_price=Decimal('10.00'),
+            unit_price=Decimal('150.00'), subtotal=Decimal('150.00'),
+        )
+
+        client = Client()
+        self.assertTrue(client.login(username='dashboard_channel_owner', password='tenant123'))
+        client.session['dashboard_mode'] = 'wholesale'
+        client.session.save()
+        today = timezone.localdate().strftime('%Y-%m-%d')
+
+        wholesale_response = client.get(reverse('dashboard'), {
+            'start_date': today,
+            'end_date': today,
+            'sale_mode_filter': 'WHOLESALE',
+        })
+        self.assertEqual(wholesale_response.status_code, 200)
+        self.assertContains(wholesale_response, '₦150.00')
+        self.assertEqual(wholesale_response.context['today_count'], 1)
+        self.assertEqual(wholesale_response.context['today_revenue'], Decimal('150.00'))
+
+        both_response = client.get(reverse('dashboard'), {
+            'start_date': today,
+            'end_date': today,
+            'sale_mode_filter': 'BOTH',
+        })
+        self.assertEqual(both_response.status_code, 200)
+        self.assertContains(both_response, '₦190.00')
+        self.assertEqual(both_response.context['today_count'], 2)
+        self.assertEqual(both_response.context['today_revenue'], Decimal('190.00'))
+
+    def test_standard_plan_is_retail_only_and_gets_upgrade_notice_for_wholesale_filters(self):
+        owner, profile, shop = self.create_tenant('standard_channel_owner')
+        profile.plan = 'STANDARD'
+        profile.save()
+        Sale.objects.create(
+            receipt_number='STANDARD-RETAIL',
+            subtotal=Decimal('25.00'),
+            tax_amount=Decimal('0.00'),
+            total_amount=Decimal('25.00'),
+            cashier=owner,
+            shop=shop,
+            sale_mode='RETAIL',
+        )
+        Sale.objects.create(
+            receipt_number='STANDARD-WHOLESALE',
+            subtotal=Decimal('100.00'),
+            tax_amount=Decimal('0.00'),
+            total_amount=Decimal('100.00'),
+            cashier=owner,
+            shop=shop,
+            sale_mode='WHOLESALE',
+        )
+
+        client = Client()
+        self.assertTrue(client.login(username=owner.username, password='tenant123'))
+
+        dashboard_response = client.get(reverse('dashboard'))
+        self.assertEqual(dashboard_response.context['today_count'], 1)
+        self.assertEqual(dashboard_response.context['today_revenue'], Decimal('25.00'))
+        self.assertNotContains(dashboard_response, 'Retail Sales Only')
+
+        restricted_dashboard = client.get(reverse('dashboard'), {'sale_mode_filter': 'BOTH'})
+        self.assertEqual(restricted_dashboard.context['sale_mode_filter'], 'RETAIL')
+        self.assertEqual(restricted_dashboard.context['today_count'], 1)
+        self.assertContains(restricted_dashboard, 'Upgrade to Premium or Golden Premium')
+
+        sales_response = client.get(reverse('sales_history'))
+        self.assertEqual(sales_response.context['sale_mode_filter'], 'RETAIL')
+        self.assertContains(sales_response, 'STANDARD-RETAIL')
+        self.assertNotContains(sales_response, 'STANDARD-WHOLESALE')
+        self.assertNotContains(sales_response, 'Sales Channel')
+
+        restricted_sales = client.get(
+            reverse('sales_history'),
+            {'sale_mode_filter': 'WHOLESALE'},
+        )
+        self.assertEqual(restricted_sales.context['sale_mode_filter'], 'RETAIL')
+        self.assertContains(restricted_sales, 'Upgrade to Premium or Golden Premium')
+        self.assertContains(restricted_sales, 'STANDARD-RETAIL')
+        self.assertNotContains(restricted_sales, 'STANDARD-WHOLESALE')
+
+        export_response = client.get(
+            reverse('export_sales_csv'),
+            {'sale_mode_filter': 'BOTH'},
+            follow=True,
+        )
+        self.assertContains(export_response, 'Upgrade to Premium or Golden Premium')
+        self.assertContains(export_response, 'STANDARD-RETAIL')
+        self.assertNotContains(export_response, 'STANDARD-WHOLESALE')
+
+    def test_paid_plans_can_toggle_retail_and_wholesale_modes(self):
+        for plan in ('PREMIUM', 'GOLDEN_PREMIUM'):
+            with self.subTest(plan=plan):
+                owner, owner_profile, shop = self.create_tenant(f'mode_{plan.lower()}')
+                owner_profile.plan = plan
+                owner_profile.tenant_type = 'RETAIL'
+                owner_profile.save()
+                client = Client()
+                self.assertTrue(client.login(username=owner.username, password='tenant123'))
+
+                retail_response = client.get(reverse('dashboard'))
+                self.assertEqual(retail_response.status_code, 200)
+                self.assertContains(retail_response, 'Mode:')
+
+                wholesale_response = client.get(reverse('toggle_dashboard'))
+                self.assertEqual(wholesale_response.status_code, 302)
+                self.assertEqual(client.session['dashboard_mode'], 'wholesale')
+
+                dashboard_response = client.get(reverse('dashboard'))
+                self.assertEqual(dashboard_response.status_code, 200)
+                self.assertContains(dashboard_response, 'WHOLESALE MODE')
+
+                retail_response = client.get(reverse('toggle_dashboard'))
+                self.assertEqual(retail_response.status_code, 302)
+                self.assertEqual(client.session['dashboard_mode'], 'retail')
+
+        free_owner, free_profile, free_shop = self.create_tenant('mode_free')
+        free_profile.plan = 'FREE'
+        free_profile.save()
+        free_client = Client()
+        self.assertTrue(free_client.login(username='mode_free', password='tenant123'))
+        free_client.get(reverse('toggle_dashboard'))
+        self.assertEqual(free_client.session['dashboard_mode'], 'retail')
+
+        standard_owner, standard_profile, standard_shop = self.create_tenant('mode_standard')
+        standard_profile.plan = 'STANDARD'
+        standard_profile.save()
+        standard_client = Client()
+        self.assertTrue(standard_client.login(username='mode_standard', password='tenant123'))
+        standard_client.get(reverse('toggle_dashboard'))
+        self.assertEqual(standard_client.session['dashboard_mode'], 'retail')
+
     @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
     def test_password_reset_flow_sends_link_and_changes_password(self):
         from django.core import mail
@@ -1648,3 +1961,224 @@ class RMSModelsAndAPITests(TestCase):
         response = self.client.post(reverse('password_reset'), {'email': 'unknown@example.com'})
         self.assertRedirects(response, reverse('password_reset_done'))
         self.assertEqual(mail.outbox, [])
+
+
+class ProductExpiryNotificationTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            'expiry_owner',
+            email='owner@example.com',
+            password='tenant123',
+        )
+        self.owner.profile.role = 'ADMIN'
+        self.owner.profile.tenant_owner = self.owner
+        self.owner.profile.is_approved = True
+        self.owner.profile.save()
+        self.shop = Shop.objects.create(name='Expiry Shop', tenant_owner=self.owner)
+        self.owner.profile.shop = self.shop
+        self.owner.profile.save()
+
+        self.staff = User.objects.create_user(
+            'expiry_staff',
+            email='staff@example.com',
+            password='tenant123',
+        )
+        self.staff.profile.shop = self.shop
+        self.staff.profile.is_approved = True
+        self.staff.profile.save()
+
+    def test_expiry_scan_queues_detailed_alerts_once_for_all_tenant_users(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from rms.models import NotificationEmail, NotificationPushDelivery, ProductExpiryAlert
+
+        today = timezone.localdate()
+        soon_product = Product.objects.create(
+            name='Soon Product',
+            sku='SOON-001',
+            batch_number='B-SOON',
+            cost_price=Decimal('25.00'),
+            selling_price=Decimal('30.00'),
+            stock_quantity=3,
+            expiry_date=today + timedelta(days=30),
+            shop=self.shop,
+        )
+        expired_product = Product.objects.create(
+            name='Expired Product',
+            sku='EXPIRED-001',
+            batch_number='B-OLD',
+            cost_price=Decimal('10.00'),
+            selling_price=Decimal('15.00'),
+            stock_quantity=2,
+            expiry_date=today,
+            shop=self.shop,
+        )
+        Product.objects.create(
+            name='Empty Expired Product',
+            sku='EMPTY-001',
+            cost_price=Decimal('1.00'),
+            selling_price=Decimal('2.00'),
+            stock_quantity=0,
+            expiry_date=today - timedelta(days=1),
+            shop=self.shop,
+        )
+        inactive_user = User.objects.create_user(
+            'inactive_expiry_user',
+            email='inactive@example.com',
+            password='tenant123',
+        )
+        inactive_user.profile.shop = self.shop
+        inactive_user.profile.save()
+        inactive_user.is_active = False
+        inactive_user.save(update_fields=['is_active'])
+
+        other_owner = User.objects.create_user(
+            'other_expiry_owner',
+            email='other@example.com',
+            password='tenant123',
+        )
+        other_owner.profile.role = 'ADMIN'
+        other_owner.profile.tenant_owner = other_owner
+        other_owner.profile.save()
+        other_shop = Shop.objects.create(name='Other Shop', tenant_owner=other_owner)
+        other_product = Product.objects.create(
+            name='Other Tenant Expired Product',
+            sku='OTHER-001',
+            cost_price=Decimal('2.00'),
+            selling_price=Decimal('4.00'),
+            stock_quantity=1,
+            expiry_date=today,
+            shop=other_shop,
+        )
+
+        call_command('send_product_expiry_alerts', stdout=StringIO())
+        call_command('send_product_expiry_alerts', stdout=StringIO())
+
+        alerts = ProductExpiryAlert.objects.order_by('alert_type')
+        self.assertEqual(alerts.count(), 3)
+        other_alert = ProductExpiryAlert.objects.get(product=other_product)
+        self.assertEqual(other_alert.notification.target_tenant, other_owner)
+        self.assertEqual(
+            NotificationEmail.objects.filter(notification=other_alert.notification).count(),
+            1,
+        )
+        soon_alert = alerts.get(product=soon_product)
+        expired_alert = alerts.get(product=expired_product)
+        self.assertEqual(
+            NotificationEmail.objects.filter(notification=soon_alert.notification).count(),
+            2,
+        )
+        self.assertEqual(
+            NotificationEmail.objects.filter(notification=expired_alert.notification).count(),
+            2,
+        )
+        self.assertEqual(
+            NotificationPushDelivery.objects.filter(notification=soon_alert.notification).count(),
+            2,
+        )
+        self.assertEqual(
+            NotificationPushDelivery.objects.filter(notification=expired_alert.notification).count(),
+            2,
+        )
+        self.assertIn('stock remaining: 3', soon_alert.notification.message)
+        self.assertIn('estimated stock value at risk: ₦75.00', soon_alert.notification.message)
+        self.assertTrue(
+            NotificationEmail.objects.filter(
+                notification=soon_alert.notification,
+                message__contains='₦75.00',
+            ).exists()
+        )
+        self.assertIn('batch: B-OLD', expired_alert.notification.message)
+        self.assertIn('estimated cost-value loss: ₦20.00', expired_alert.notification.message)
+
+        owner_client = Client()
+        self.assertTrue(owner_client.login(username='expiry_owner', password='tenant123'))
+        expired_page = owner_client.get(reverse('expired_products'))
+        self.assertEqual(expired_page.status_code, 200)
+        self.assertContains(expired_page, 'Expired Product')
+
+        client = Client()
+        self.assertTrue(client.login(username='expiry_staff', password='tenant123'))
+        response = client.get(reverse('get_unread_notifications_api'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['unread_count'], 2)
+
+    @override_settings(VAPID_PUBLIC_KEY='public-key', WEB_PUSH_ENABLED=True)
+    def test_push_subscription_api_saves_current_users_subscription(self):
+        client = Client()
+        self.assertTrue(client.login(username='expiry_owner', password='tenant123'))
+
+        invalid_response = client.post(reverse('push_subscription_api'), json.dumps({
+            'subscription': {
+                'endpoint': 'https://attacker.example.test/push',
+                'keys': {'p256dh': 'public-key-data', 'auth': 'auth-data'},
+            },
+        }), content_type='application/json')
+        self.assertEqual(invalid_response.status_code, 400)
+
+        response = client.post(reverse('push_subscription_api'), json.dumps({
+            'subscription': {
+                'endpoint': 'https://fcm.googleapis.com/subscription/1',
+                'keys': {'p256dh': 'public-key-data', 'auth': 'auth-data'},
+            },
+        }), content_type='application/json')
+
+        self.assertEqual(response.status_code, 200)
+        from rms.models import PushSubscription
+        subscription = PushSubscription.objects.get()
+        self.assertEqual(subscription.user, self.owner)
+        self.assertEqual(subscription.p256dh, 'public-key-data')
+
+    def test_push_worker_sends_subscribed_user_and_skips_unsubscribed_user(self):
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from django.core.management import call_command
+        from rms.management.commands.send_notification_emails import Command as EmailCommand
+        from rms.models import NotificationPushDelivery, PushSubscription
+
+        product = Product.objects.create(
+            name='Push Expired Product',
+            sku='PUSH-001',
+            cost_price=Decimal('5.00'),
+            selling_price=Decimal('8.00'),
+            stock_quantity=4,
+            expiry_date=timezone.localdate(),
+            shop=self.shop,
+        )
+        call_command('send_product_expiry_alerts', stdout=StringIO())
+        PushSubscription.objects.create(
+            user=self.owner,
+            endpoint='https://fcm.googleapis.com/subscription/owner',
+            p256dh='owner-public-key',
+            auth='owner-auth',
+        )
+
+        fake_webpush = Mock()
+        fake_webpush_module = SimpleNamespace(
+            WebPushException=type('WebPushException', (Exception,), {}),
+            webpush=fake_webpush,
+        )
+        with override_settings(
+            VAPID_PUBLIC_KEY='public-key',
+            VAPID_PRIVATE_KEY='private-key',
+            VAPID_SUBJECT='mailto:test@example.com',
+        ), patch.dict('sys.modules', {'pywebpush': fake_webpush_module}):
+            sent, failed, pending, paused = EmailCommand()._send_push_deliveries(limit=10)
+
+        self.assertEqual((sent, failed, pending, paused), (1, 0, 0, ''))
+        fake_webpush.assert_called_once()
+        push_payload = json.loads(fake_webpush.call_args.kwargs['data'])
+        self.assertIn('estimated cost-value loss: ₦20.00', push_payload['body'])
+        self.assertEqual(push_payload['url'], '/products/expired/')
+        self.assertEqual(
+            NotificationPushDelivery.objects.filter(status='SKIPPED').count(),
+            1,
+        )
+        self.assertTrue(
+            NotificationPushDelivery.objects.filter(
+                notification__title__icontains=product.name,
+                user=self.owner,
+                status='SENT',
+            ).exists()
+        )
